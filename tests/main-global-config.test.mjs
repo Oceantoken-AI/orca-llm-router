@@ -17,7 +17,7 @@ process.env.XDG_CONFIG_HOME = join(home, 'xdg')
 process.env.TMPDIR = join(home, 'tmp')
 mkdirSync(process.env.TMPDIR, { recursive: true })
 
-const { applyGlobalAgentConfig, restoreGlobalAgentConfig, openCodeProfileRouted, codexProfileRouted } = await import('../worker/main.mjs')
+const { applyGlobalAgentConfig, restoreGlobalAgentConfig, openCodeProfileRouted, codexProfileRouted, globalPublishFlags } = await import('../worker/main.mjs')
 const { DEFAULT_CONFIG, normalizeConfig } = await import('../worker/sidecar.mjs')
 
 const codexFile = join(process.env.CODEX_HOME, 'config.toml')
@@ -116,6 +116,25 @@ test('the OpenCode Agents tab toggle opts in without the outside-Orca setting', 
   assert.equal(openCodeProfileRouted(disabled), false)
 })
 
+test('a fresh install does not route Codex or OpenCode globally', () => {
+  const fresh = normalizeConfig(structuredClone(DEFAULT_CONFIG))
+  assert.equal(codexProfileRouted(fresh), false)
+  assert.equal(openCodeProfileRouted(fresh), false)
+})
+
+test('a launch-only profile does not publish a global config', () => {
+  const launchOnly = normalizeConfig({
+    ...structuredClone(config),
+    agentProfiles: [{ agent: 'codex', enabled: true, scope: 'router-only', name: 'Codex' }]
+  })
+  const global = normalizeConfig({
+    ...structuredClone(config),
+    agentProfiles: [{ agent: 'codex', enabled: true, scope: 'system-default', name: 'Codex' }]
+  })
+  assert.equal(codexProfileRouted(launchOnly), false)
+  assert.equal(codexProfileRouted(global), true)
+})
+
 test('the Codex Agents tab toggle also opts in to the global catalog', () => {
   const enabled = normalizeConfig({
     ...structuredClone(config),
@@ -188,4 +207,18 @@ test('enabling OpenCode publish creates its global config when none exists yet',
   assert.deepEqual(Object.keys(written.provider['orca-router'].models), ['demo/model'])
   await restoreGlobalAgentConfig(orca, { codex: false, opencode: true })
   assert.equal(existsSync(opencodeFile), false)
+})
+
+test('turning the gateway off also withdraws the per-agent global writes', () => {
+  const geminiConfig = normalizeConfig({
+    ...config,
+    agentProfiles: [{ agent: 'gemini', name: 'Gemini CLI', model: '', enabled: true, scope: 'system-default' }]
+  })
+  const on = globalPublishFlags(geminiConfig, { enabled: true, routeOutsideOrca: false })
+  assert.equal(on.codex, false)
+  assert.equal(on.opencode, false)
+  assert.equal(on.others, true)
+  const off = globalPublishFlags(geminiConfig, { enabled: false, routeOutsideOrca: false })
+  assert.equal(off.others, false, 'turning the gateway off leaves no other-agent global write active')
+  assert.equal(on.others !== off.others, true, 'the settings refresh detects the switch')
 })

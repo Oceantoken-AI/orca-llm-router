@@ -234,15 +234,19 @@ export const AUTH_ERROR_PATTERN = new RegExp(
     `${AUTH_VERDICT}[\\s_-]+${AUTH_CREDENTIAL}`,
     `${AUTH_CREDENTIAL}[_-]+${AUTH_VERDICT}`,
     `${AUTH_VERDICT}[_-]+(?:${AUTH_CREDENTIAL}|${AUTH_TOKEN})`,
-    'authentication_error',
-    'unauthorized'
+    'authentication_error'
   ].join('|'),
   'is'
 )
+// A bare `unauthorized` is a real code/type, but in a message it is often
+// prose that opens a service-level 401 ("Unauthorized: the token exchange
+// failed because the service is disabled"), which must not become a verdict
+// about the credential.
+const UNAUTHORIZED_CODE_PATTERN = /unauthorized/i
 /** True when a provider's own words say the credential was rejected. */
 export function looksLikeCredentialRejection({ code = '', type = '', reason = '', message = '' } = {}) {
   const described = `${code} ${type} ${reason}`
-  return AUTH_ERROR_PATTERN.test(described) || AUTH_ERROR_PATTERN.test(message)
+  return AUTH_ERROR_PATTERN.test(described) || UNAUTHORIZED_CODE_PATTERN.test(described) || AUTH_ERROR_PATTERN.test(message)
 }
 export const KEY_BLOCK_LEASE_MS = 30 * 60_000
 
