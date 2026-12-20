@@ -124,7 +124,7 @@ Cut down context bloat and speed up responses with prompt whitespace/ANSI compre
 Click the **Orca LLM Router** icon in Orca's sidebar. The gateway starts automatically on `127.0.0.1:18080`.
 
 ### Step 2: Add Your Providers
-- **API Keys**: Go to **Providers → Add provider**, choose any of the **34 built-in presets** (OpenAI, Anthropic, Gemini, OpenRouter, etc.), and paste your API key.
+- **API Keys**: Go to **Providers → Add provider**, choose any of the **35 built-in presets** (OpenAI, Anthropic, Gemini, OpenRouter, etc.), and paste your API key.
 - **Free Web Chat**: In **Add provider**, select **Web chat** and click **Add as a provider** for DeepSeek Web or Qwen Web. Log in through the opened browser window once—your credentials are encrypted and stored automatically.
 - **Local Models**: Add Ollama, LM Studio, or vLLM as a custom endpoint.
 
@@ -154,7 +154,7 @@ Orca LLM Router includes **native web-chat transports** for **DeepSeek Web** (`c
 
 ## Supported Providers
 
-**34 built-in presets**, plus unlimited custom endpoints and local servers:
+**35 built-in presets**, plus unlimited custom endpoints and local servers:
 
 | Provider | Supported Protocols | Type |
 |---|---|---|
@@ -174,6 +174,7 @@ Orca LLM Router includes **native web-chat transports** for **DeepSeek Web** (`c
 | **Mistral AI** | `openai` | API Key |
 | **SiliconFlow** | `openai` | Aggregator |
 | **Alibaba Bailian** | `openai` | DashScope Compatible |
+| **OceanToken** | `openai`, `responses`, `anthropic` | Aggregator |
 | **Qiniu, Fenno, Infistar, RunAPI** | `openai`, `anthropic` | Specialized Endpoints |
 | **Local Models (Ollama, LM Studio, vLLM)** | `openai`, `anthropic`, `gemini` | Self-Hosted / Localhost |
 
