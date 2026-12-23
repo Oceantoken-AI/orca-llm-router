@@ -2,7 +2,7 @@
 
 [![Orca Plugin Directory](https://img.shields.io/badge/Orca%20Plugin-Install%20on%20orca.dev-6366f1?style=for-the-badge&logo=orca)](https://orca.dev/plugins/addisflava/orca-llm-router)
 [![Version: 1.3.56](https://img.shields.io/badge/Version-1.3.56-blue?style=for-the-badge)](package.json)
-[![Providers: 34+](https://img.shields.io/badge/Providers-34%2B%20Presets-success?style=for-the-badge)](#supported-providers)
+[![Providers: 35+](https://img.shields.io/badge/Providers-35%2B%20Presets-success?style=for-the-badge)](#supported-providers)
 [![Agents: 45+](https://img.shields.io/badge/Agents-45%2B%20Supported-purple?style=for-the-badge)](#supported-coding-agents)
 [![Free Web Chat](https://img.shields.io/badge/Free%20Web%20Chat-DeepSeek%20%7C%20Qwen-emerald?style=for-the-badge)](#free-web-chat-transports-)
 [![Privacy](https://img.shields.io/badge/Privacy-100%25%20Localhost-green?style=for-the-badge)](#privacy--security)
@@ -243,7 +243,7 @@ Install it directly from the Orca Plugin Directory:
 ```text
 🧵 1/5 Tired of coding agents crashing mid-task because an AI provider rate-limited you?
 
-Meet Orca LLM Router: one local gateway that connects 45+ coding agents across 34+ providers with an intelligent 4-tier fallback architecture.
+Meet Orca LLM Router: one local gateway that connects 45+ coding agents across 35 providers with an intelligent 4-tier fallback architecture.
 
 Install now: https://orca.dev/plugins/addisflava/orca-llm-router
 
@@ -269,4 +269,4 @@ https://orca.dev/plugins/addisflava/orca-llm-router
 
 ### 3. Short Marketplace Card Copy (75 Words)
 
-> Never let provider rate limits or outages kill an agent workflow again. Orca LLM Router gives you a single local endpoint (`127.0.0.1:18080`) that connects 45+ coding agents (Claude Code, Codex, OpenCode, Cursor, Pi) to 34+ model providers with a 4-tier zero-downtime fallback architecture. Features multi-key credential pools with weighted rotation, native web-chat transports for free DeepSeek and Qwen web accounts, and opt-in token compression. Your keys stay encrypted in Orca’s vault. Zero telemetry.
+> Never let provider rate limits or outages kill an agent workflow again. Orca LLM Router gives you a single local endpoint (`127.0.0.1:18080`) that connects 45+ coding agents (Claude Code, Codex, OpenCode, Cursor, Pi) to 35 model providers with a 4-tier zero-downtime fallback architecture. Features multi-key credential pools with weighted rotation, native web-chat transports for free DeepSeek and Qwen web accounts, and opt-in token compression. Your keys stay encrypted in Orca’s vault. Zero telemetry.

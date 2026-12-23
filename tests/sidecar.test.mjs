@@ -486,13 +486,13 @@ test('oceantoken preset serves OpenAI, Responses and Anthropic from one base URL
     getSecret: (name) => (name === 'oceantoken-key' ? 'sk-test' : undefined),
     fetchImpl: async (url, init) => {
       calls.push({ url, method: init.method, authorization: init.headers.authorization })
-      return new Response(JSON.stringify({ available: 12.5, balance: 12.5, currency: 'usd' }), { status: 200 })
+      return new Response(JSON.stringify({ available: 12.5, balance: 99, currency: 'eur' }), { status: 200 })
     }
   })
   assert.deepEqual(calls, [{ url: 'https://api.oceantoken.ai/oceantoken/billing/summary', method: 'POST', authorization: 'Bearer sk-test' }])
   const balance = usage.meters.find((meter) => meter.id === 'balance')
-  assert.equal(balance.remaining, 12.5)
-  assert.equal(balance.unit, 'USD')
+  assert.equal(balance.remaining, 12.5, 'reads the available field, not balance')
+  assert.equal(balance.unit, 'eur', 'the response currency is the unit')
 })
 
 test('convertLegacyConfig imports providers, rules, keys and profiles', () => {
