@@ -184,6 +184,59 @@ test('a rejected web-chat credential rotates to the second key in the same reque
   }
 })
 
+test('a web-chat 429 keeps retry-after and content-type and writes a window mark', async () => {
+  const config = {
+    version: 4,
+    token: 'orca-router',
+    providers: [{
+      name: 'deepseek-web',
+      displayName: 'DeepSeek Web',
+      transport: 'deepseek-web',
+      protocols: ['openai'],
+      models: [{ id: 'deepseek-chat' }],
+      keys: [{ id: 'k1', secretKey: 'ds-auth', enabled: true }],
+    }],
+    routes: [],
+    aliases: {},
+    retries: 1,
+  }
+  const rateLimitedFetch = async (url) => {
+    if (url.includes('create_pow_challenge')) {
+      return jsonResponse({ data: { biz_data: { challenge: { algorithm: 'x', challenge: 'c', salt: 's', expire_at: 1, difficulty: 1, signature: 'sig' } } } })
+    }
+    if (url.includes('chat_session/create')) return jsonResponse({ data: { biz_data: { chat_session: { id: 'sess-1' } } } })
+    if (url.includes('chat/completion')) {
+      const headers = { 'content-type': 'application/json', 'retry-after': '30' }
+      return {
+        status: 429,
+        ok: false,
+        headers: { get: (name) => headers[String(name).toLowerCase()] ?? null },
+        text: async () => JSON.stringify({ error: { message: 'too many requests' } }),
+        json: async () => ({ error: { message: 'too many requests' } }),
+        body: null,
+      }
+    }
+    throw new Error('unexpected URL ' + url)
+  }
+  await withSidecar(config, rateLimitedFetch, async (base, sidecar) => {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    // The re-wrapped error response must keep the provider's headers and body.
+    assert.equal(res.status, 429)
+    assert.equal(res.headers.get('retry-after'), '30')
+    assert.match(res.headers.get('content-type') ?? '', /application\/json/)
+    assert.equal((await res.json()).error.type, 'rate_limit_error')
+    // A 429 with a stated reset is a rolling window, not a spent balance.
+    const blocks = sidecar.keyBlocks()
+    assert.equal(blocks.length, 1)
+    assert.equal(blocks[0].credential, 'ds-auth')
+    assert.equal(blocks[0].reason, 'window')
+  })
+})
+
 test('POST /reset-session drops a webchat session', async () => {
   const config = {
     version: 3,

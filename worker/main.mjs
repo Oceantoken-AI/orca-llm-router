@@ -190,8 +190,11 @@ export function usageShowsHeadroom(meters = []) {
 // still accepted. An `auth` mark therefore ignores it: a revoked key with a
 // positive balance would otherwise be un-marked on every poll and cost one more
 // 401 per cycle.
-export function usageMayClearMark(block, meters = []) {
+export function usageMayClearMark(block, meters = [], fetchedAt = Infinity) {
   if (!block || block.reason === 'auth') return false
+  // A reading cached before the 429 says "headroom" but predates the verdict.
+  // Only a meter fetched after the mark was written may lift it.
+  if (block.markedAt != null && Number(fetchedAt) <= Number(block.markedAt)) return false
   // A balance cannot prove a rolling window has reset, so a `window` mark only
   // listens to quota meters; a `quota` mark accepts either kind.
   const relevant = (meters ?? []).filter((meter) => meter && (
@@ -2000,8 +2003,11 @@ export default async function activate(orca) {
     const blocked = new Map((sidecar?.keyBlocks?.() ?? []).map((block) => [block.credential, block]))
     for (const result of results) {
       for (const key of result?.keys ?? []) {
-        // Only positive evidence clears a mark.
-        if (usageMayClearMark(blocked.get(key.secretKey), key.meters)) {
+        // Only positive evidence clears a mark, and only when it was fetched
+        // after the mark was written: a cached reading from before the 429
+        // still says "headroom" and must not erase the fresh verdict.
+        const fetchedAt = Number.isFinite(key.fetchedAt) ? key.fetchedAt : 0
+        if (usageMayClearMark(blocked.get(key.secretKey), key.meters, fetchedAt)) {
           sidecar?.clearKeyBlock?.(result.provider, key.secretKey)
         }
       }

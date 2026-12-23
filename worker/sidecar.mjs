@@ -3126,12 +3126,19 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
         if (typeof id !== 'string' || !id || !raw || typeof raw !== 'object') continue
         const reason = raw.reason === 'quota' || raw.reason === 'window' || raw.reason === 'auth' ? raw.reason : null
         if (!reason) continue
-        // `null` means auth (no expiry). Anything else that is not a number is
-        // a corrupt snapshot, not a permanent verdict — drop it instead.
-        if (raw.until != null && !Number.isFinite(raw.until)) continue
-        const until = Number.isFinite(raw.until) ? raw.until : null
+        // `null` means auth (no expiry). A quota/window mark without an expiry
+        // is a corrupt snapshot, not a permanent verdict — drop it instead.
+        if (raw.until == null) {
+          if (reason !== 'auth') continue
+        } else if (!Number.isFinite(raw.until)) continue
+        const until = raw.until == null ? null : raw.until
         if (until != null && until <= timestamp) continue
-        keyBlocks.set(id, { reason, code: typeof raw.code === 'string' ? raw.code.slice(0, 120) : '', until })
+        keyBlocks.set(id, {
+          reason,
+          code: typeof raw.code === 'string' ? raw.code.slice(0, 120) : '',
+          until,
+          markedAt: Number.isFinite(raw.markedAt) ? raw.markedAt : timestamp
+        })
       }
     }
     if (Array.isArray(state.providerHealth)) {
@@ -3441,7 +3448,7 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     if (!id || !block) return
     const previous = keyBlocks.get(id)
     if (previous && previous.until === block.until && previous.reason === block.reason && previous.code === block.code) return
-    keyBlocks.set(id, block)
+    keyBlocks.set(id, { ...block, markedAt: now() })
     markRuntimeDirty()
   }
   const clearKeyBlock = (id) => {

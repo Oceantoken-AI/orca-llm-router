@@ -3530,6 +3530,14 @@ test('usageMayClearMark only lifts the mark a meter can speak for', () => {
   // A positive balance says nothing about a revoked key.
   assert.equal(usageMayClearMark({ reason: 'auth' }, balance), false)
   assert.equal(usageMayClearMark(undefined, balance), false)
+  // A reading fetched before (or at) the mark cannot erase the fresh verdict:
+  // the cached poll still shows the balance that predates the 429.
+  const marked = { reason: 'quota', markedAt: 1_000 }
+  assert.equal(usageMayClearMark(marked, balance, 999), false)
+  assert.equal(usageMayClearMark(marked, balance, 1_000), false)
+  assert.equal(usageMayClearMark(marked, balance, 1_001), true)
+  // A mark written before markedAt existed keeps the old behaviour.
+  assert.equal(usageMayClearMark({ reason: 'quota' }, balance, 0), true)
 })
 
 test('usageShowsHeadroom only clears on positive evidence', () => {
@@ -3611,6 +3619,22 @@ test('key blocks survive a runtime snapshot and drop expired ones on restore', a
     }
   })
   assert.deepEqual(corrupt.keyBlocks(), [])
+  // An expiry-free quota/window mark is corrupt too: only auth may be permanent.
+  const noExpiry = createSidecar({
+    getConfig: () => config,
+    getSecret: () => 'sk-first',
+    fetchImpl: async () => new Response('{}'),
+    onLog: () => {},
+    initialState: {
+      ...snapshot,
+      keyBlocks: [['deepseek-key-1', { reason: 'quota', code: 'insufficient_quota', until: null }]]
+    }
+  })
+  assert.deepEqual(noExpiry.keyBlocks(), [])
+  // The snapshot records when the mark was written so a stale usage meter
+  // cannot lift it; a snapshot from before that field falls back to restore time.
+  assert.ok(Number.isFinite(snapshot.keyBlocks[0][1].markedAt))
+  assert.equal(restored.keyBlocks()[0].markedAt, snapshot.keyBlocks[0][1].markedAt)
   // An auth mark (until: null) is legitimate and must survive.
   const authOnly = createSidecar({
     getConfig: () => config,
@@ -3774,6 +3798,174 @@ test('worker key pool handlers add, update and remove keys without resurrecting 
   await call('router.key.remove', { provider: 'deepseek', secretKey: 'deepseek-b' })
   assert.equal((await keysOf()).length, 1)
   assert.equal(store.get('router.config').providers.find((provider) => provider.name === 'deepseek').keys.length, 1)
+})
+
+test('router.keyUsage does not let a cached reading clear a mark written after it', async () => {
+  const store = new Map()
+  const secrets = new Map([['metered-key-1', 'sk-metered']])
+  const handlers = new Map()
+  const provider = {
+    ...deepseekProvider,
+    name: 'metered-pool',
+    keys: [{ id: 'k1', secretKey: 'metered-key-1', enabled: true }],
+    usageFetch: {
+      connectors: [{
+        endpoint: 'https://usage.example.test/balance',
+        mapping: { meters: [{ id: 'usd', kind: 'balance', limit: 10, used: '$.spent' }] }
+      }]
+    }
+  }
+  const seed = normalizeConfig({
+    providers: [provider],
+    defaultFallback: { mode: 'retry', models: [], retryCount: 0 },
+    retries: 0,
+    routes: [],
+    aliases: {},
+    clientKeys: [],
+    agentProfiles: DEFAULT_CONFIG.agentProfiles
+  })
+  const clone = (value) => JSON.parse(JSON.stringify(value))
+  const makeOrca = () => ({
+    storage: {
+      get: async (key) => (store.has(key) ? clone(store.get(key)) : null),
+      set: async (key, value) => {
+        store.set(key, clone(value))
+      }
+    },
+    settings: {
+      get: async () => ({ enabled: false, port: 18080, bindHost: '127.0.0.1', timeoutMs: 600000, retries: 2, baseDelayMs: 0 })
+    },
+    secrets: {
+      get: async (key) => (secrets.has(key) ? secrets.get(key) : null),
+      set: async (key, value) => {
+        secrets.set(key, value)
+      },
+      delete: async (key) => {
+        secrets.delete(key)
+      }
+    },
+    host: { call: async () => null },
+    panels: {
+      handle: (name, fn) => handlers.set(name, fn),
+      post: () => {}
+    },
+    commands: { register: () => {} },
+    hooks: { on: () => {} },
+    events: { on: () => {} },
+    log: () => {}
+  })
+  const { default: activate } = await import('../worker/main.mjs')
+  const originalFetch = globalThis.fetch
+  let usageCalls = 0
+  globalThis.fetch = async (url) => {
+    // Ignore the background models.dev refresh activate() kicks off.
+    if (!String(url).includes('usage.example.test')) return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    usageCalls++
+    return new Response(JSON.stringify({ spent: 3 }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  try {
+    store.set('router.config', clone(seed))
+    await activate(makeOrca())
+    const call = (name, input) => handlers.get(name)(input)
+    // 1) Fill the per-key usage cache while the key looks healthy.
+    const first = await call('router.keyUsage', {})
+    const cachedAt = first.providers[0].keys[0].fetchedAt
+    assert.equal(usageCalls, 1)
+    // 2) A 429 then writes a quota mark for the same credential.
+    store.set('router.runtime', {
+      version: 1,
+      savedAt: Date.now(),
+      keyBlocks: [['metered-key-1', {
+        reason: 'quota',
+        code: 'insufficient_quota',
+        until: Date.now() + 60_000,
+        markedAt: Date.now()
+      }]]
+    })
+    await activate(makeOrca())
+    const blockOf = async () => (await call('router.status', {}))
+      .providers.find((item) => item.name === 'metered-pool').keyUsage[0].block ?? null
+    assert.equal((await blockOf())?.reason, 'quota')
+    // 3) A panel poll inside the 60s cache window is not evidence: the reading
+    // predates the mark even though it shows headroom.
+    const polled = await call('router.keyUsage', {})
+    assert.equal(usageCalls, 1, 'the poll reused the cached reading')
+    assert.equal(polled.providers[0].keys[0].fetchedAt, cachedAt)
+    assert.equal((await blockOf())?.reason, 'quota', 'a reading from before the mark cannot lift it')
+    // 4) An explicit refresh fetches after the mark and clears it.
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    await call('router.keyUsage', { refresh: true })
+    assert.equal(usageCalls, 2)
+    assert.equal(await blockOf(), null)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('router.keyBlock.clear falls back to the credential name when the provider name is stale', async () => {
+  const store = new Map()
+  const secrets = new Map()
+  const handlers = new Map()
+  const seed = normalizeConfig({
+    providers: [{ ...deepseekProvider, keys: [{ id: 'renamed-key', secretKey: 'deepseek-key-1', enabled: true }] }],
+    defaultFallback: { mode: 'retry', models: [], retryCount: 0 },
+    retries: 0,
+    routes: [],
+    aliases: {},
+    clientKeys: [],
+    agentProfiles: DEFAULT_CONFIG.agentProfiles
+  })
+  const clone = (value) => JSON.parse(JSON.stringify(value))
+  store.set('router.config', clone(seed))
+  store.set('router.runtime', {
+    version: 1,
+    savedAt: Date.now(),
+    keyBlocks: [['deepseek-key-1', { reason: 'window', code: '', until: Date.now() + 60_000 }]]
+  })
+  const orca = {
+    storage: {
+      get: async (key) => (store.has(key) ? clone(store.get(key)) : null),
+      set: async (key, value) => {
+        store.set(key, clone(value))
+      }
+    },
+    settings: {
+      get: async () => ({ enabled: false, port: 18080, bindHost: '127.0.0.1', timeoutMs: 600000, retries: 2, baseDelayMs: 0 })
+    },
+    secrets: {
+      get: async (key) => (secrets.has(key) ? secrets.get(key) : null),
+      set: async (key, value) => {
+        secrets.set(key, value)
+      },
+      delete: async (key) => {
+        secrets.delete(key)
+      }
+    },
+    host: { call: async () => null },
+    panels: {
+      handle: (name, fn) => handlers.set(name, fn),
+      post: () => {}
+    },
+    commands: { register: () => {} },
+    hooks: { on: () => {} },
+    events: { on: () => {} },
+    log: () => {}
+  }
+  const { default: activate } = await import('../worker/main.mjs')
+  await activate(orca)
+  const call = (name, input) => handlers.get(name)(input)
+  const blockOf = async () => {
+    const status = await call('router.status', {})
+    return status.providers.find((provider) => provider.name === 'deepseek').keyUsage[0].block ?? null
+  }
+  assert.equal((await blockOf())?.reason, 'window')
+  // The panel may still send an old provider name after a rename; the mark is
+  // keyed by credential, so the clear falls back to a global keyRef lookup.
+  const cleared = await call('router.keyBlock.clear', { provider: 'renamed-provider', secretKey: 'deepseek-key-1', id: 'renamed-key' })
+  assert.deepEqual(cleared, { ok: true, cleared: true })
+  assert.equal(await blockOf(), null)
+  const again = await call('router.keyBlock.clear', { provider: 'renamed-provider', secretKey: 'deepseek-key-1', id: 'renamed-key' })
+  assert.deepEqual(again, { ok: true, cleared: false })
 })
 
 // ---------------------------------------------------------------------------
