@@ -1,7 +1,7 @@
 // Web-chat helpers for the router sidecar.
 //
 // Pure building blocks the sidecar's forwardOnce branch composes with the
-// router's own closure (pickKey, getSecret, keyIdentity, cooldown state). It
+// router's own closure (pickKey, getSecret, keyIdentity, per-request rotation). It
 // builds synthetic OpenAI Responses so the existing streamResponse /
 // openAIResponseToAnthropic translation pipeline handles client-protocol
 // conversion for free. Nothing here depends on a FreeDeepseekAPI server.
@@ -46,15 +46,17 @@ export function webchatSessionKey(transport, affinityKey, keyIdentity) {
 
 export function buildWebChatResponse(status, body, contentType, { retryAfter = null, stream = false } = {}) {
   const text = String(body ?? '')
-  const headers = new Map([
-    ['content-type', contentType],
-    ...(retryAfter ? [['retry-after', String(retryAfter)]] : []),
-  ])
+  // A real Headers instance, not a `{ get }` stub: the gateway re-wraps error
+  // responses with `new Response(body, { headers })`, and a stub object is
+  // serialized as a literal `get` header — losing retry-after and turning the
+  // JSON content type into text/plain.
+  const headers = new Headers({ 'content-type': contentType })
+  if (retryAfter) headers.set('retry-after', String(retryAfter))
   const encoder = new TextEncoder()
   return {
     status,
     ok: status >= 200 && status < 300,
-    headers: { get: (name) => headers.get(String(name).toLowerCase()) ?? null },
+    headers,
     body: stream
       ? new ReadableStream({
           start(controller) {

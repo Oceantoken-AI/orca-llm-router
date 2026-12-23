@@ -132,6 +132,111 @@ test('web-chat provider surfaces a typed 401 upstream failure', async () => {
   })
 })
 
+test('a rejected web-chat credential rotates to the second key in the same request', async () => {
+  const config = {
+    version: 4,
+    token: 'orca-router',
+    providers: [{
+      name: 'deepseek-web',
+      displayName: 'DeepSeek Web',
+      transport: 'deepseek-web',
+      protocols: ['openai'],
+      models: [{ id: 'deepseek-chat' }],
+      keys: [
+        { id: 'k1', secretKey: 'ds-auth', enabled: true },
+        { id: 'k2', secretKey: 'ds-auth-2', enabled: true },
+      ],
+    }],
+    routes: [],
+    aliases: {},
+    retries: 2,
+  }
+  const sidecar = createSidecar({
+    getConfig: () => config,
+    getSecret: (k) => (k === 'ds-auth' || k === 'ds-auth-2' ? { token: `token-${k}`, cookie: 'session=abc' } : null),
+    fetchImpl: async (url) => {
+      if (url.includes('create_pow_challenge')) return jsonResponse({}, 401)
+      throw new Error('should not reach ' + url)
+    },
+    onLog: () => {},
+    solvePOW: async () => 42,
+  })
+  const addr = await sidecar.start('127.0.0.1', 0)
+  try {
+    const res = await fetch(`http://127.0.0.1:${addr.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(res.status, 401)
+    const credentials = (sidecar.logs.at(-1).failures ?? []).map((failure) => failure.credential)
+    assert.deepEqual(credentials, ['k1', 'k2'], 'the pool rotates instead of retrying one key')
+    // Both keys are rejected, so the second request is answered locally.
+    const blocked = await fetch(`http://127.0.0.1:${addr.port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(blocked.status, 429)
+    assert.match((await blocked.json()).error.message, /re-authenticate/)
+  } finally {
+    await sidecar.stop()
+  }
+})
+
+test('a web-chat 429 keeps retry-after and content-type and writes a window mark', async () => {
+  const config = {
+    version: 4,
+    token: 'orca-router',
+    providers: [{
+      name: 'deepseek-web',
+      displayName: 'DeepSeek Web',
+      transport: 'deepseek-web',
+      protocols: ['openai'],
+      models: [{ id: 'deepseek-chat' }],
+      keys: [{ id: 'k1', secretKey: 'ds-auth', enabled: true }],
+    }],
+    routes: [],
+    aliases: {},
+    retries: 1,
+  }
+  const rateLimitedFetch = async (url) => {
+    if (url.includes('create_pow_challenge')) {
+      return jsonResponse({ data: { biz_data: { challenge: { algorithm: 'x', challenge: 'c', salt: 's', expire_at: 1, difficulty: 1, signature: 'sig' } } } })
+    }
+    if (url.includes('chat_session/create')) return jsonResponse({ data: { biz_data: { chat_session: { id: 'sess-1' } } } })
+    if (url.includes('chat/completion')) {
+      const headers = { 'content-type': 'application/json', 'retry-after': '30' }
+      return {
+        status: 429,
+        ok: false,
+        headers: { get: (name) => headers[String(name).toLowerCase()] ?? null },
+        text: async () => JSON.stringify({ error: { message: 'too many requests' } }),
+        json: async () => ({ error: { message: 'too many requests' } }),
+        body: null,
+      }
+    }
+    throw new Error('unexpected URL ' + url)
+  }
+  await withSidecar(config, rateLimitedFetch, async (base, sidecar) => {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    // The re-wrapped error response must keep the provider's headers and body.
+    assert.equal(res.status, 429)
+    assert.equal(res.headers.get('retry-after'), '30')
+    assert.match(res.headers.get('content-type') ?? '', /application\/json/)
+    assert.equal((await res.json()).error.type, 'rate_limit_error')
+    // A 429 with a stated reset is a rolling window, not a spent balance.
+    const blocks = sidecar.keyBlocks()
+    assert.equal(blocks.length, 1)
+    assert.equal(blocks[0].credential, 'ds-auth')
+    assert.equal(blocks[0].reason, 'window')
+  })
+})
+
 test('POST /reset-session drops a webchat session', async () => {
   const config = {
     version: 3,
@@ -201,7 +306,7 @@ test('qwen-web resolves its canonical model id to the correct upstream model', a
   }
 })
 
-test('web-chat key exhaustion uses the router_exhausted contract with Retry-After', async () => {
+test('web-chat key exhaustion uses the router_exhausted contract', async () => {
   const nowValue = 10_000_000
   const config = {
     version: 3,
@@ -211,7 +316,7 @@ test('web-chat key exhaustion uses the router_exhausted contract with Retry-Afte
       transport: 'deepseek-web',
       protocols: ['openai'],
       models: [{ id: 'deepseek-chat' }],
-      keys: [{ id: 'k1', secretKey: 'ds-auth', enabled: true }],
+      keys: [{ id: 'k1', secretKey: 'ds-auth', enabled: true, limits: { rpm: 1 } }],
     }],
     routes: [],
     aliases: {},
@@ -225,7 +330,7 @@ test('web-chat key exhaustion uses the router_exhausted contract with Retry-Afte
     initialState: {
       version: 1,
       savedAt: nowValue,
-      keyCooldowns: [['ds-auth', nowValue + 60_000]],
+      keyStates: [['ds-auth', { requests: [nowValue - 1000], tokens: [], images: [] }]],
     },
   })
   const addr = await sidecar.start('127.0.0.1', 0)
@@ -235,8 +340,8 @@ test('web-chat key exhaustion uses the router_exhausted contract with Retry-Afte
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'deepseek-chat', messages: [{ role: 'user', content: 'hi' }] }),
     })
-    assert.equal(res.status, 420)
-    assert.equal(res.headers.get('retry-after'), '60')
+    assert.equal(res.status, 429)
+    assert.equal(res.headers.get('retry-after'), null)
     const json = await res.json()
     assert.equal(json.error.type, 'router_exhausted')
     assert.equal(json.error.code, 'all_keys_exhausted')
