@@ -2339,8 +2339,11 @@ test('classifyKeyFailure reads quota, window, auth and unknown failures apart', 
   )
   assert.equal(classifyKeyFailure({ status: 401, message: 'Your API token has expired', now }).reason, 'auth')
   // Project- and service-level prose at 401 is not a verdict about the key; a
-  // match here would mean a permanent mark for the whole pool.
+  // match here would mean a permanent mark for the whole pool. A bare
+  // "Unauthorized" prose line is still not a verdict, but the code is.
   assert.equal(classifyKeyFailure({ status: 401, message: 'The token exchange failed because the service is disabled', now }), null)
+  assert.equal(classifyKeyFailure({ status: 401, message: 'Unauthorized: the token exchange failed because the service is disabled', now }), null)
+  assert.equal(classifyKeyFailure({ status: 401, code: 'unauthorized', now }).reason, 'auth')
   assert.equal(classifyKeyFailure({ status: 401, message: 'The Secret Manager API is disabled for this project', now }), null)
   assert.equal(classifyKeyFailure({ status: 401, message: 'Invalid request: token budget exceeded for this organization', now }), null)
   assert.equal(classifyKeyFailure({ status: 401, message: 'model not enabled for this region', now }), null)
@@ -5146,7 +5149,7 @@ test('compression leaves a bare Responses input string and instructions alone by
   assert.equal(body.instructions, 'system instructions')
 })
 
-test('normalizeConfig keeps valid route VPN references and drops dangling ones', () => {
+test('normalizeConfig keeps route VPN references even when the server is disabled or missing', () => {
   const servers = [
     { id: 'vpn-a', name: 'Home', type: 'socks5', host: '127.0.0.1', port: 1080 },
     { id: 'vpn-b', name: 'Off', type: 'http', host: '127.0.0.1', port: 8080, enabled: false }
@@ -5161,13 +5164,14 @@ test('normalizeConfig keeps valid route VPN references and drops dangling ones',
   })
   assert.deepEqual(config.vpnServers.map((s) => s.id), ['vpn-a', 'vpn-b'])
   assert.equal(config.routes.find((r) => r.name === 'via-a').vpn, 'vpn-a')
-  // Disabled and unknown servers degrade to a direct connection.
-  assert.equal(config.routes.find((r) => r.name === 'via-off').vpn, undefined)
-  assert.equal(config.routes.find((r) => r.name === 'via-missing').vpn, undefined)
+  // Disabled and unknown servers stay referenced so requests fail instead of
+  // silently going direct.
+  assert.equal(config.routes.find((r) => r.name === 'via-off').vpn, 'vpn-b')
+  assert.equal(config.routes.find((r) => r.name === 'via-missing').vpn, 'nope')
   assert.deepEqual(buildChainFromFallback(config, 'via-a', null)[0].vpn, 'vpn-a')
 })
 
-test.skip('a route VPN tunnels upstream calls while other routes stay direct', async () => {
+test('a route VPN tunnels upstream calls while other routes stay direct', async () => {
   const upstream = createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ id: 'r', choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }))
@@ -5219,21 +5223,78 @@ test.skip('a route VPN tunnels upstream calls while other routes stay direct', a
   }
 })
 
-test('normalizeConfig seeds one sample VPN server only when none were configured', () => {
+test('a route with a missing or disabled VPN fails instead of connecting direct', async () => {
+  const cases = [
+    ['missing', []],
+    ['disabled', [{ id: 'vpn-a', name: 'Off', type: 'http', host: '127.0.0.1', port: 3128, enabled: false }]]
+  ]
+  for (const [label, servers] of cases) {
+    const config = testConfig({
+      providers: [deepseekProvider],
+      vpnServers: servers,
+      routes: [
+        { name: 'vpn-route', targets: [{ provider: 'deepseek', model: 'deepseek-chat' }], strategy: 'ordered', vpn: 'vpn-a' }
+      ]
+    })
+    let directCalls = 0
+    const fetchImpl = async () => { directCalls++; throw new Error('direct fetch must not be used') }
+    await withSidecar(config, fetchImpl, async (base, sidecar) => {
+      const response = await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'vpn-route', messages: [{ role: 'user', content: 'hi' }] })
+      })
+      assert.equal(response.status, 502, label)
+      const body = await response.json()
+      assert.equal(body.error.code, 'vpn_unavailable', label)
+      assert.equal(directCalls, 0, `${label}: the VPN route never goes direct`)
+      assert.equal(sidecar.logs.at(-1).status, 502, label)
+      assert.equal(sidecar.logs.at(-1).errorCode, 'vpn_unavailable', label)
+    })
+  }
+})
+
+test('a terminal upstream failure is marked so it is not counted as a failover', async () => {
+  const config = testConfig({
+    providers: [{ ...deepseekProvider, keys: [{ id: 'only-key', secretKey: 'only-secret', enabled: true }] }],
+    routes: [{
+      name: 'retry-route',
+      targets: [{ provider: 'deepseek', model: 'deepseek-chat' }],
+      strategy: 'ordered',
+      retries: 1
+    }]
+  })
+  let calls = 0
+  await withSidecar(config, async () => {
+    calls++
+    return new Response('boom', { status: 500 })
+  }, async (base, sidecar) => {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'retry-route', messages: [{ role: 'user', content: 'hi' }] })
+    })
+    assert.equal(res.status, 500)
+    await res.text()
+    assert.equal(calls, 2)
+    const entry = sidecar.logs.at(-1)
+    assert.equal(entry.failedOver, true)
+    assert.equal(entry.failures.length, 2)
+    assert.equal(entry.failures[0].terminal, undefined)
+    assert.equal(entry.failures[1].terminal, true, 'the final failed hop is the response, not a failover')
+  }, { 'only-secret': 'sk-test' })
+})
+
+test('normalizeConfig does not seed a public proxy by default', () => {
   const fresh = normalizeConfig({})
-  assert.equal(fresh.vpnServers.length, 1)
-  assert.equal(fresh.vpnServers[0].id, 'sample-us-proxy')
-  assert.equal(fresh.vpnServers[0].host, '47.85.161.37')
-  // The sample is never attached to a route automatically.
+  assert.deepEqual(fresh.vpnServers, [])
   assert.equal(fresh.routes.length, 0)
-  // An existing config with an empty list also gets the one-time sample.
+  // An existing config with an empty list stays empty.
   const stale = testConfig({ vpnServers: [] })
-  assert.equal(stale.vpnServers.length, 1)
-  assert.equal(stale.vpnServers[0].id, 'sample-us-proxy')
-  assert.equal(stale.vpnSampleDismissed, true)
-  // Removing the last server opts out permanently.
-  const cleared = testConfig({ vpnServers: [], vpnSampleDismissed: true })
-  assert.deepEqual(cleared.vpnServers, [])
+  assert.deepEqual(stale.vpnServers, [])
+  // The old public starter proxy is dropped on upgrade.
+  const legacy = testConfig({ vpnServers: [{ id: 'sample-us-proxy', name: 'sample', type: 'http', host: '47.85.161.37', port: 3128 }] })
+  assert.deepEqual(legacy.vpnServers, [])
 })
 
 // ---------------------------------------------------------------------------

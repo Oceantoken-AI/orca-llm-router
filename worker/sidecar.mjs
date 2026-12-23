@@ -31,7 +31,7 @@ import { homedir } from 'node:os'
 import { createSchedulerState, classifyKeyFailure, looksLikeCredentialRejection, normalizeCircuitBreaker, normalizeProviderHealth, normalizeScheduler, rankProviderTargets, retryAfterMs, selectScheduledKey } from './scheduler.mjs'
 import { COMPRESSION_MODES, bodyCharLength, compressChatBody, normalizeCompression, normalizeContextRelay, relayChatBody } from './transforms.mjs'
 import { canonicalCacheKey, createResponseCache, extractPromptText, normalizeResponseCache, semanticParamsKey, shouldCacheRequest, stableStringify } from './cache.mjs'
-import { SAMPLE_VPN_SERVER, createProxyFetch, findVpnServer, normalizeVpnServers } from './proxy.mjs'
+import { createProxyFetch, findVpnServer, normalizeVpnServers } from './proxy.mjs'
 import { quoteCost } from './pricing.mjs'
 import { claudeGatewayModels, decodeSyntheticModelId } from './agent-catalog.mjs'
 import { describeUpstreamError, pickRateLimitHeaders } from './diagnostics.mjs'
@@ -124,7 +124,7 @@ export const PROVIDER_PRESETS = [
   // Native web-chat transports. These drive the free web subscriptions directly
   // (no HTTP gateway to reach); the router supplies the auth credential via a
   // `secrets:own` secret. baseUrl is unused and kept empty.
-  { id: 'deepseek-web', name: 'DeepSeek Web', baseUrl: '', transport: 'deepseek-web', capabilities: ['openai_chat_completions'], defaultModels: ['deepseek-chat', 'deepseek-reasoner', 'deepseek-reasoner-search', 'deepseek-v4-pro'], websiteUrl: 'https://chat.' + 'deepseek.com/' },
+  { id: 'deepseek-web', name: 'DeepSeek Web', baseUrl: '', transport: 'deepseek-web', capabilities: ['openai_chat_completions'], defaultModels: ['deepseek-chat', 'deepseek-reasoner', 'deepseek-reasoner-search', 'deepseek-v4-pro'], websiteUrl: 'https://chat.deepseek.com/' },
   { id: 'qwen-web', name: 'Qwen Web', baseUrl: '', transport: 'qwen-web', capabilities: ['openai_chat_completions'], defaultModels: ['qwen3-max', 'qwen3-max-thinking', 'qwen3-plus', 'qwen3-plus-thinking'], websiteUrl: 'https://chat.qwen.ai/' }
 ]
 
@@ -185,11 +185,8 @@ export const DEFAULT_CONFIG = {
   routes: [],
   aliases: {},
   // Reusable VPN / proxy servers. Routes reference one by id; a route without
-  // a reference stays on the direct connection. A working public US proxy is
-  // seeded for a first-run trial; it is never attached to a route.
-  vpnServers: [SAMPLE_VPN_SERVER],
-  // Set once the sample has been offered, so clearing the list is respected.
-  vpnSampleDismissed: false,
+  // a reference stays on the direct connection.
+  vpnServers: [],
   // Global policies: ordered request matchers that rewrite or redirect.
   policies: [],
   defaultModel: '',
@@ -269,10 +266,9 @@ const slug = (value) => String(value ?? '').trim().toLowerCase().replace(/[^a-z0
 
 // Route names are selectors agents send verbatim, so they keep their
 // case and punctuation. Only provider names are slugged.
-function normalizeRoutes(input, vpnServers = []) {
+function normalizeRoutes(input) {
   const routes = []
   const seen = new Set()
-  const vpnIds = new Set(vpnServers.filter((server) => server.enabled !== false).map((server) => server.id))
   for (const raw of Array.isArray(input) ? input : []) {
     if (!raw || typeof raw !== 'object') continue
     const name = String(raw.name ?? '').trim()
@@ -293,8 +289,9 @@ function normalizeRoutes(input, vpnServers = []) {
       strategy: raw.strategy === 'ordered' ? 'ordered' : 'fastest',
       enabled: raw.enabled !== false,
       retries: normalizeRetries(raw.retries, 2),
-      // A dangling or disabled reference degrades to a direct connection.
-      ...(vpnIds.has(String(raw.vpn ?? '')) ? { vpn: String(raw.vpn) } : {})
+      // A route keeps its proxy reference even when the server is missing or
+      // disabled: requests fail instead of silently going direct.
+      ...(String(raw.vpn ?? '').trim() ? { vpn: String(raw.vpn).trim() } : {})
     })
   }
   return routes
@@ -665,13 +662,8 @@ export function normalizeConfig(input) {
       return !legacyReference
     })
   const aliases = source.aliases && typeof source.aliases === 'object' ? source.aliases : {}
-  // Configs predating VPN support, and configs whose list was never populated,
-  // get one working sample server so the feature can be tried immediately.
-  // The flag records that the offer was made, so clearing the list is final.
-  const vpnDismissed = source.vpnSampleDismissed === true
-  const seedSampleVpn = !vpnDismissed && (!Array.isArray(source.vpnServers) || source.vpnServers.length === 0)
-  const vpnServers = normalizeVpnServers(seedSampleVpn ? [SAMPLE_VPN_SERVER] : source.vpnServers)
-  const routes = mergeLegacyAliases(normalizeRoutes(rawRoutes, vpnServers), aliases, providers ?? [])
+  const vpnServers = normalizeVpnServers(source.vpnServers)
+  const routes = mergeLegacyAliases(normalizeRoutes(rawRoutes), aliases, providers ?? [])
   const normalizedPolicies = policies.map((policy, index) => ({
     id: policy.id ?? `policy-${index + 1}`,
     name: policy.name ?? `Policy ${index + 1}`,
@@ -706,7 +698,6 @@ export function normalizeConfig(input) {
     routes: migrated.routes,
     aliases,
     vpnServers,
-    vpnSampleDismissed: vpnDismissed || seedSampleVpn,
     policies: migrated.policies,
     defaultFallback: migrated.defaultFallback,
     migration: migrated.migration,
@@ -3023,16 +3014,31 @@ export function deriveAffinityKey(headers = {}, body = null) {
   return `prompt:${createHash('sha256').update(stableStringify(prompt)).digest('hex')}`
 }
 
-export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Date.now, solvePOW = solvePOWFn, initialState = null, persistState = null }) {
+export function createSidecar({ getConfig, getSecret, fetchImpl, observeFetch = null, onLog, now = Date.now, solvePOW = solvePOWFn, initialState = null, persistState = null }) {
   const baseFetch = fetchImpl ?? globalThis.fetch
   const proxyFetch = createProxyFetch({ getSecret, baseFetch })
   // Routes opt in to a VPN server by id. Every upstream call made while that
   // route serves a request uses this scoped fetch; everything else stays direct.
+  // A tunnel does not go through native fetch, so it is wrapped in the same
+  // observer that records stalled and failed upstream calls.
   const scopedFetch = (vpnId, config = configRef()) => {
+    if (!vpnId) return baseFetch
     const server = findVpnServer(config, vpnId)
-    return server ? (url, init) => proxyFetch(url, init, server) : baseFetch
+    if (!server) {
+      // A route that asked for a tunnel must never fall back to a direct
+      // connection because the server is missing or switched off.
+      return async () => {
+        const error = new Error(`the VPN server for this route is unavailable (${vpnId}); refusing to connect direct`)
+        error.code = 'vpn_unavailable'
+        error.status = 502
+        error.type = 'router_unavailable'
+        throw error
+      }
+    }
+    const call = (url, init) => proxyFetch(url, init, server)
+    return typeof observeFetch === 'function' ? observeFetch(call) : call
   }
-  const vpnLabel = (config, vpnId) => findVpnServer(config, vpnId)?.name ?? null
+  const vpnLabel = (config, vpnId) => findVpnServer(config, vpnId)?.name ?? (vpnId ? String(vpnId) : null)
   const webchatSessions = new WebChatSessionStore({ now })
   let webchatRequestCount = 0
   const logs = []
@@ -4433,6 +4439,7 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     let madeAttempt = false
     let exhaustedReason = ''
     let exhaustedBlockedUntil = 0
+    let vpnUnavailable = ''
     const startedTotal = now()
 
     chainLoop: for (let chainIndex = 0; chainIndex < orderedChain.length; chainIndex++) {
@@ -4632,12 +4639,14 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
           if (status >= 400) {
             // Final upstream error (no retry/failover left): record the
             // credential and Retry-After so the durable request log explains
-            // which key the provider rate-limited.
+            // which key the provider rate-limited. `terminal: true` marks the
+            // response itself, so it is not counted as a failover.
             failures.push({
               provider: target.provider.name,
               model: target.model,
               status,
               credential: key?.id ?? undefined,
+              terminal: true,
               ...(upstreamRetryAfter ? { retryAfter: upstreamRetryAfter } : {})
             })
           }
@@ -4728,6 +4737,21 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
           return
         } catch (error) {
           emitRecord(deferredEntry)
+          if (error?.code === 'vpn_unavailable') {
+            // No upstream call was made: this is a route configuration failure,
+            // not a provider failure. Do not charge the circuit breaker, and do
+            // not retry the same target.
+            vpnUnavailable = String(error.message ?? error)
+            lastStatus = 502
+            failures.push({
+              provider: target.provider.name,
+              model: target.model,
+              status: 502,
+              error: String(error.message ?? error),
+              code: 'vpn_unavailable'
+            })
+            break
+          }
           madeAttempt = true
           recordProviderOutcome(target.provider, 'failure', config)
           attempts.push(`${attemptKey}#${error?.name ?? 'error'}`)
@@ -4807,6 +4831,15 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
     const scheduler = normalizeScheduler(config.scheduler)
     const allExhausted = lastAttemptExhausted && !allCircuitOpen
     const finalStatus = allExhausted ? scheduler.exhaustedStatus : allCircuitOpen ? 503 : lastStatus
+    const vpnErrorBody = vpnUnavailable
+      ? JSON.stringify({
+          error: {
+            type: 'router_unavailable',
+            code: 'vpn_unavailable',
+            message: vpnUnavailable
+          }
+        })
+      : ''
     const finalError = allExhausted
       ? JSON.stringify({
           error: {
@@ -4823,7 +4856,7 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
               message: 'every candidate provider is temporarily circuit-open'
             }
           })
-        : lastErrorBody
+        : vpnErrorBody || lastErrorBody
     if (routePinKey) routeAffinity.delete(routePinKey)
     if (attempts.length > 0 && routeName) {
       stats.routeFailovers[routeName] = (stats.routeFailovers[routeName] ?? 0) + 1
@@ -4844,7 +4877,7 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
       // one comes back instead of making it guess a backoff.
       responseHeaders['retry-after'] = String(Math.max(1, Math.ceil((exhaustedBlockedUntil - now()) / 1000)))
     }
-    log({ upstream: null, resolvedProvider: null, route: routeName, agent, vpn: vpnLabel(config, chain[0]?.vpn), requestModel: requestedModel, resolvedModel: effectiveModel, protocol: clientProtocol, stream: wantsStream, failedOver: attempts.length > 0, errorCode: allExhausted ? 'all_keys_exhausted' : allCircuitOpen ? 'provider_circuit_open' : 'upstream_failed', status: finalStatus, latencyMs: now() - startedTotal, attempts, failures, retryAfter: responseHeaders['retry-after'] ?? null, error: allExhausted ? 'all keys exhausted' : allCircuitOpen ? 'all providers circuit-open' : lastErrorBody ? 'upstream failed' : 'all providers failed', compression: compressionInfo, relay: relayUsed ? relayInfo : null, cache: cachePlan ? (relayUsed ? 'bypass' : 'miss') : null, requestBody: routedBody, requestHeaders: redactValue(req.headers), responseBody: finalError }, { config, status: finalStatus })
+    log({ upstream: null, resolvedProvider: null, route: routeName, agent, vpn: vpnLabel(config, chain[0]?.vpn), requestModel: requestedModel, resolvedModel: effectiveModel, protocol: clientProtocol, stream: wantsStream, failedOver: attempts.length > 0, errorCode: allExhausted ? 'all_keys_exhausted' : allCircuitOpen ? 'provider_circuit_open' : vpnUnavailable ? 'vpn_unavailable' : 'upstream_failed', status: finalStatus, latencyMs: now() - startedTotal, attempts, failures, retryAfter: responseHeaders['retry-after'] ?? null, error: allExhausted ? 'all keys exhausted' : allCircuitOpen ? 'all providers circuit-open' : vpnUnavailable ? 'vpn unavailable' : lastErrorBody ? 'upstream failed' : 'all providers failed', compression: compressionInfo, relay: relayUsed ? relayInfo : null, cache: cachePlan ? (relayUsed ? 'bypass' : 'miss') : null, requestBody: routedBody, requestHeaders: redactValue(req.headers), responseBody: finalError }, { config, status: finalStatus })
     res.writeHead(finalStatus, responseHeaders)
     if (allCircuitOpen) {
       res.end(JSON.stringify({
@@ -4864,6 +4897,10 @@ export function createSidecar({ getConfig, getSecret, fetchImpl, onLog, now = Da
           message: exhaustedReason || 'all configured credentials are over their limits'
         }
       }))
+      return
+    }
+    if (vpnErrorBody) {
+      res.end(vpnErrorBody)
       return
     }
     res.end(JSON.stringify({ error: { message: finalError ? String(finalError).slice(0, 2000) : 'all providers failed' } }))
